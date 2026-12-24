@@ -675,6 +675,51 @@ def test_precheck_fills_delivery_from_the_shipping_address(client, db, invoice):
     assert data["form_data"]["buyer_trade_name"] == "GST Buyer"
 
 
+def test_bill_to_ship_to_igst_same_seller_buyer_state_end_to_end(client, db, company, invoice):
+    """Issue #1908: Maharashtra seller + Maharashtra buyer + place of supply 29 with IGST."""
+    company.gst = "27AABCT1234Q1Z5"
+    company.address = "1 MG Road\nMumbai\n400001"
+    invoice.company_gst = company.gst
+    invoice.company_address = company.address
+    invoice.ledger_gst = "27BBBCD5678R2Z9"
+    invoice.ledger_address = "2 Link Road\nPune\n411001"
+    invoice.place_of_supply = "29"
+    db.flush()
+
+    pre = client.get(f"/api/invoices/{invoice.id}/eway-bill/precheck")
+    assert pre.status_code == 200
+    pre_data = pre.json()
+    assert pre_data["valid"] is True
+    assert pre_data["form_data"]["transaction_type"] == "2"
+    assert pre_data["form_data"]["buyer_state_code"] == "27"
+    assert pre_data["form_data"]["ship_to_state_code"] == "29"
+
+    form = pre_data["form_data"]
+    form.update({
+        "buyer_address_1": "Plot 9, Whitefield",
+        "buyer_place": "Bengaluru",
+        "buyer_pincode": "560066",
+        "vehicle_number": "MH12AB1234",
+        "distance_km": 850,
+    })
+    gen = client.post(f"/api/invoices/{invoice.id}/eway-bill/generate", json=form)
+    assert gen.status_code == 200, gen.text
+    bill = gen.json()["billLists"][0]
+    assert bill["transType"] == 2
+    assert bill["fromGstin"] == "27AABCT1234Q1Z5"
+    assert bill["fromStateCode"] == 27
+    assert bill["toGstin"] == "27BBBCD5678R2Z9"
+    assert bill["toStateCode"] == 27
+    assert bill["actualToStateCode"] == 29
+    assert bill["igstValue"] == 180.0
+
+    # Leaving ship_to_state_code equal to seller & buyer state still fails with 422.
+    bad_form = {**form, "ship_to_state_code": "27"}
+    bad = client.post(f"/api/invoices/{invoice.id}/eway-bill/generate", json=bad_form)
+    assert bad.status_code == 422
+    assert [e["field"] for e in bad.json()["detail"]["errors"]] == ["ship_to_state_code"]
+
+
 # ── Tenant scoping ──
 
 def test_another_companys_transporter_is_out_of_reach(client, db):

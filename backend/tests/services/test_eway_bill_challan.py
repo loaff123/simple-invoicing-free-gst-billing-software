@@ -201,6 +201,11 @@ def test_job_work_shipped_elsewhere_does_not_claim_it_is_not_needed():
     assert _small_warning(challan) is None
 
 
+def test_job_work_with_other_state_place_of_supply_does_not_claim_it_is_not_needed():
+    challan = make_challan(purpose="job_work", interstate=False, place_of_supply="29", **SMALL)
+    assert _small_warning(challan) is None
+
+
 def test_job_work_with_an_unknown_seller_state_does_not_claim_it_is_not_needed():
     challan = make_challan(purpose="job_work", interstate=False, company_gst="", **SMALL)
     company = SimpleNamespace(**{**COMPANY.__dict__, "gst": ""})

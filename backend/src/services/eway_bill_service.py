@@ -44,6 +44,7 @@ from src.core.eway_bill_codes import (
     SUB_SUPPLY_OTHERS,
     TRANSACTION_BILL_FROM_DISPATCH_FROM,
     TRANSACTION_BILL_TO_SHIP_TO,
+    TRANSACTION_COMBINATION,
     TRANSACTION_REGULAR,
     TRANSACTION_TYPE_CODES,
     TRANSPORT_MODE_CODES,
@@ -350,15 +351,21 @@ def pre_check(
     buyer_state_code = extract_state_code(buyer_gstin)
     buyer_state_code = buyer_state_code if buyer_state_code != "00" else ""
 
-    # ── Delivery: goods going somewhere other than the billing address are a Bill
-    # To - Ship To movement, where the address fields carry the Ship To party.
+    # ── Delivery: goods going somewhere other than the billing address (or with a
+    # place of supply in another state) are a Bill To - Ship To movement, where
+    # the address fields carry the Ship To party.
     shipping_address = _s(invoice.shipping_address)
     ships_elsewhere = bool(shipping_address) and " ".join(shipping_address.split()) != " ".join(buyer_address.split())
+    raw_pos = _s(getattr(invoice, "place_of_supply", None))
+    place_of_supply = raw_pos if _valid_state_code(raw_pos) else ""
+    pos_differs_from_buyer = bool(place_of_supply) and bool(buyer_state_code) and place_of_supply != buyer_state_code
+    bill_to_ship_to = ships_elsewhere or pos_differs_from_buyer
     delivery_address = shipping_address if ships_elsewhere else buyer_address
     buyer_address_1, buyer_address_2 = _split_address(delivery_address)
     buyer_pincode = _extract_pincode(delivery_address)
-    # Only a billing address is known to be in the buyer's GST state.
-    buyer_place = "" if ships_elsewhere else STATE_CODES.get(buyer_state_code, "")
+    # Only a billing address in the buyer's state is known to be in that GST state.
+    buyer_place = "" if bill_to_ship_to else STATE_CODES.get(buyer_state_code, "")
+    ship_to_state_code = place_of_supply if (bill_to_ship_to and place_of_supply) else buyer_state_code
 
     # ── Seller GSTIN (mandatory) ──
     if not seller_gstin:
@@ -407,6 +414,12 @@ def pre_check(
             message=f"Filled from the {noun}'s shipping address. Check the delivery state, and change "
                     "the transaction type to Regular if the goods stay with the buyer in the same state.",
         ))
+    elif pos_differs_from_buyer:
+        missing.append(EwayBillValidationError(
+            field="ship_to_state_code",
+            message=f"Set to Bill To - Ship To from the {noun}'s place of supply ({place_of_supply}). "
+                    "Check the delivery address, PIN code and state.",
+        ))
 
     item_errors = validate_invoice(invoice, items, products_map)
 
@@ -428,6 +441,7 @@ def pre_check(
             seller_state_code not in ("", "00")
             and seller_state_code == buyer_state_code
             and not ships_elsewhere
+            and not pos_differs_from_buyer
             and float(invoice.igst_amount or 0) <= 0
         )
         needs_eway_at_any_value = not known_same_state
@@ -462,8 +476,8 @@ def pre_check(
         buyer_place=buyer_place,
         buyer_state_code=buyer_state_code,
         buyer_pincode=buyer_pincode,
-        ship_to_state_code=buyer_state_code,
-        transaction_type=TRANSACTION_BILL_TO_SHIP_TO if ships_elsewhere else TRANSACTION_REGULAR,
+        ship_to_state_code=ship_to_state_code,
+        transaction_type=TRANSACTION_BILL_TO_SHIP_TO if bill_to_ship_to else TRANSACTION_REGULAR,
     )
     sub_supply_label: str | None = None
     if is_challan:
@@ -643,21 +657,66 @@ def validate_form_against_invoice(form: EwayBillFormData, invoice: Invoice) -> l
 
     # The portal wants CGST+SGST within a state and IGST across states, and the
     # tax is whatever the invoice computed, so the states have to agree with it.
+    # For Bill To - Ship To (2), Bill From - Dispatch From (3) and Combination (4),
+    # either the billing states or the dispatch/ship-to states can establish the
+    # intra- or inter-state nature of the supply (e.g. a Maharashtra buyer billed
+    # with IGST for goods delivered to Karnataka).
     seller_state = _s(form.seller_state_code)
     buyer_state = _s(form.buyer_state_code)
     if seller_state and buyer_state:
-        if float(invoice.igst_amount or 0) > 0 and seller_state == buyer_state:
-            errors.append(EwayBillValidationError(
-                field="buyer_state_code",
-                message=f"This {noun} charges IGST, but the seller and buyer state codes are the same. "
-                        "IGST needs two different states.",
-            ))
-        if float(invoice.cgst_amount or 0) > 0 and seller_state != buyer_state:
-            errors.append(EwayBillValidationError(
-                field="buyer_state_code",
-                message=f"This {noun} charges CGST and SGST, but the seller and buyer state codes differ. "
-                        "CGST and SGST need the same state.",
-            ))
+        export = form.sub_supply_type == SUB_SUPPLY_EXPORT
+        uses_ship_to = not export and form.transaction_type in (
+            TRANSACTION_BILL_TO_SHIP_TO,
+            TRANSACTION_COMBINATION,
+        )
+        uses_dispatch = form.transaction_type in (
+            TRANSACTION_BILL_FROM_DISPATCH_FROM,
+            TRANSACTION_COMBINATION,
+        )
+        dispatch_state = _s(form.dispatch_state_code) or seller_state
+        ship_to_state = _s(form.ship_to_state_code) or buyer_state
+
+        from_states = {seller_state, dispatch_state} if uses_dispatch else {seller_state}
+        to_states = {buyer_state, ship_to_state} if uses_ship_to else {buyer_state}
+        has_interstate_leg = any(f != t for f in from_states for t in to_states)
+        has_intrastate_leg = any(f == t for f in from_states for t in to_states)
+
+        state_field = (
+            "ship_to_state_code"
+            if uses_ship_to
+            else "dispatch_state_code"
+            if uses_dispatch
+            else "buyer_state_code"
+        )
+        if float(invoice.igst_amount or 0) > 0 and not has_interstate_leg:
+            if uses_ship_to or uses_dispatch:
+                message = (
+                    f"This {noun} charges IGST, but all the state codes on the bill are the same. "
+                    "IGST needs two different states."
+                )
+            else:
+                message = (
+                    f"This {noun} charges IGST, but the seller and buyer state codes are the same. "
+                    "IGST needs two different states, or a Bill To - Ship To / Bill From - Dispatch From "
+                    "transaction with another state."
+                )
+            errors.append(EwayBillValidationError(field=state_field, message=message))
+        has_intra_tax = (
+            float(invoice.cgst_amount or 0) > 0
+            or float(getattr(invoice, "sgst_amount", 0) or 0) > 0
+        )
+        if has_intra_tax and not has_intrastate_leg:
+            if uses_ship_to or uses_dispatch:
+                message = (
+                    f"This {noun} charges CGST and SGST, but none of the origin and destination state codes match. "
+                    "CGST and SGST need the same state."
+                )
+            else:
+                message = (
+                    f"This {noun} charges CGST and SGST, but the seller and buyer state codes differ. "
+                    "CGST and SGST need the same state."
+                )
+            errors.append(EwayBillValidationError(field=state_field, message=message))
 
     doc_date = _parse_doc_date(form.transport_doc_date)
     raw_date = _doc_date_value(invoice)
